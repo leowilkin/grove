@@ -62,6 +62,9 @@ struct GitInfo: Codable, Hashable, Sendable {
     var worktrees: [WorktreeRecord] = []
     var gitDir: String?
     var commonDir: String?
+    /// Ignored files a clone wouldn't bring back, like `.env`, relative to the checkout.
+    /// Optional so caches written before it existed still load.
+    var localFiles: [String]?
 
     var defaultBranchName: String? {
         guard let defaultRef else { return nil }
@@ -195,6 +198,17 @@ enum RemoteURL {
             return nil
         }
         return URL(string: s)
+    }
+
+    /// The same string for every spelling of one remote: `git@` or `https://`, with or
+    /// without `.git`, in any case.
+    static func identity(_ remote: String) -> String {
+        if let url = web(remote) {
+            var path = url.path
+            while path.hasSuffix("/") { path.removeLast() }
+            return ((url.host() ?? "") + path).lowercased()
+        }
+        return Scanner.normalize(remote.hasPrefix("file://") ? String(remote.dropFirst(7)) : remote)
     }
 
     /// `owner/repo` style short name for display.

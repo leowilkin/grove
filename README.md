@@ -34,6 +34,7 @@ After that Grove keeps itself up to date. Once a day the copy in Applications ch
 - Scanning is read-only. Git runs with `GIT_OPTIONAL_LOCKS=0`, so Grove never takes the index lock out from under your editor or terminal.
 - **Move to Trash** uses the real Trash, so Finder's Put Back works, and **⌘Z** undoes it. Removing a worktree also sets aside git's record of it (equivalent to `git worktree prune`) so undo can put it back exactly; those records are cleared after a week.
 - Removing a repository takes its linked worktrees with it, and the confirmation lists every one.
+- Removing a repository also keeps copies of the ignored files a clone won't bring back (`.env` files, `.dev.vars`, keys, `*.local.*` settings) in `~/Library/Application Support/Grove/Kept Files`, a folder only you can read. Clone the repository again, anywhere, and Grove offers to put them back. It never replaces a file that's already there. Kept files are listed in Settings.
 - Anything with uncommitted changes, unpushed commits, stashes, or no remote is called out before you confirm.
 - Branch cleanup never touches the default branch, the current branch, or a branch checked out in any worktree. Deleted branches can be restored with ⌘Z.
 - **Pin** a repository to keep it in the sidebar and out of every removal suggestion. Its stale branches can still be cleaned up.

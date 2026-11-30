@@ -33,6 +33,7 @@ private struct ItemDetail: View {
             VStack(spacing: 18) {
                 header
                 if !item.isMissing { actions }
+                if let set = store.keptSet(for: item) { keptSection(set) }
                 if let git = item.git, !item.isMissing {
                     statusSection(git)
                     if let commit = git.lastCommit { commitSection(commit) }
@@ -167,6 +168,14 @@ private struct ItemDetail: View {
             if git.stashes > 0 {
                 InfoRow("Stashes") { Text("\(git.stashes)") }
             }
+            if let files = git.localFiles, !files.isEmpty {
+                InfoRow("Ignored files") {
+                    Text(store.fileList(files))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+            }
             if let remote = git.remoteURL {
                 InfoRow("Remote") {
                     Text(RemoteURL.short(remote))
@@ -177,6 +186,27 @@ private struct ItemDetail: View {
             } else {
                 InfoRow("Remote") { Text("None — local only").foregroundStyle(.orange) }
             }
+        }
+    }
+
+    private func keptSection(_ set: KeptSet) -> some View {
+        InspectorSection("Kept Files") {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Grove kept these when you removed \(set.name) on \(set.keptAt.formatted(date: .abbreviated, time: .omitted)). Putting them back never replaces a file that's already here.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(set.files.joined(separator: "\n"))
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                HStack {
+                    Spacer()
+                    Button("Put Back") {
+                        Task { await store.putBack([(set, item)]) }
+                    }
+                }
+            }
+            .padding(12)
         }
     }
 

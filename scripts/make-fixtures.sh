@@ -85,8 +85,15 @@ git -C "$R" branch --set-upstream-to=origin/main chore/deps >/dev/null
 git -C "$R" fetch -q --prune
 age "$R" 1
 
-# Dormant, everything pushed.
-new_repo pixel-garden 220 remote; age "$CODE/pixel-garden" 220
+# Dormant, everything pushed, with an ignored .env a clone wouldn't bring back.
+new_repo pixel-garden 220 remote
+printf '.env*\nnode_modules/\n' > "$CODE/pixel-garden/.gitignore"
+commit "$CODE/pixel-garden" 220 "Ignore local files"
+git -C "$CODE/pixel-garden" push -q origin main
+echo "API_KEY=fern-test-key" > "$CODE/pixel-garden/.env"
+mkdir -p "$CODE/pixel-garden/node_modules/leaf"
+echo "SHOULD_NOT_KEEP=1" > "$CODE/pixel-garden/node_modules/leaf/.env"
+age "$CODE/pixel-garden" 220
 new_repo retro-weather 400 remote; age "$CODE/retro-weather" 400
 
 # Dormant but has unpushed work.

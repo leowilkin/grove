@@ -47,6 +47,33 @@ struct SettingsView: View {
             }
 
             Section {
+                if store.keptSets.isEmpty {
+                    Text("Nothing kept right now.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(store.keptSets) { set in
+                    LabeledContent {
+                        HStack(spacing: 8) {
+                            Button("Show in Finder") {
+                                store.reveal([store.support.keptFiles.appending(path: "\(set.id)/files").path])
+                            }
+                            Button("Move to Trash") {
+                                Task { await store.discard(set) }
+                            }
+                        }
+                    } label: {
+                        Text(set.name)
+                        Text("\(store.fileList(set.files)) · kept \(set.keptAt.formatted(date: .abbreviated, time: .omitted))")
+                    }
+                }
+            } header: {
+                Text("Kept Files")
+            } footer: {
+                Text("When you remove a repository, Grove keeps its ignored files that a clone won't bring back, like .env, and offers to put them back when you clone it again.")
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
                 Toggle("Check for updates automatically", isOn: $updater.checksAutomatically)
                 LabeledContent("Version") {
                     HStack(spacing: 8) {

@@ -10,6 +10,7 @@ struct SupportFolder: Sendable {
         .appending(path: "Grove", directoryHint: .isDirectory))
 
     var parkingLot: URL { url.appending(path: "Removed Worktree Metadata", directoryHint: .isDirectory) }
+    var keptFiles: URL { url.appending(path: "Kept Files", directoryHint: .isDirectory) }
 
     func cacheFile(for root: String) -> URL {
         url.appending(path: "Cache/\(root.replacingOccurrences(of: "/", with: "_")).json")
