@@ -9,7 +9,9 @@ struct TrashSheet: View {
     @State private var keepFiles = true
 
     var body: some View {
+        @Bindable var store = store
         let warningCount = plan.warningCount(keepingFiles: keepFiles)
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 14) {
                 IconTile(symbol: plan.onlyForgetsMissing ? "questionmark.folder.fill" : "trash.fill",
@@ -84,16 +86,37 @@ struct TrashSheet: View {
             .frame(height: listHeight)
             .padding(.horizontal, 20)
 
-            if plan.canKeepFiles {
-                Toggle("Keep ignored files like .env, and offer them back if you clone this again", isOn: $keepFiles)
-                    .toggleStyle(.checkbox)
-                    .font(.callout)
-                    .padding(.horizontal, 20)
-                    .padding(.top, 12)
+            if !plan.onlyForgetsMissing {
+                VStack(alignment: .leading, spacing: 8) {
+                    if plan.canKeepFiles {
+                        Toggle("Keep ignored files like .env, and offer them back if you clone this again", isOn: $keepFiles)
+                    }
+                    Toggle(isOn: $store.backupBeforeRemoving) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Save a backup archive first")
+                            Text("Code only, without dependencies, build output, or git history. Saved in \(store.backupDisplay).")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .toggleStyle(.checkbox)
+                .font(.callout)
+                .disabled(working)
+                .padding(.horizontal, 20)
+                .padding(.top, 12)
             }
 
             HStack {
-                if !plan.onlyForgetsMissing {
+                if let status = store.backupStatus {
+                    ProgressView().controlSize(.small)
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else if !plan.onlyForgetsMissing {
                     Text("Undo with ⌘Z, or use Put Back in the Trash.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -101,9 +124,14 @@ struct TrashSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .disabled(working)
                 Button(role: .destructive) {
                     working = true
-                    Task { await store.performTrash(plan, keepingFiles: keepFiles) }
+                    let backup = store.backupBeforeRemoving && !plan.onlyForgetsMissing
+                    Task {
+                        await store.performTrash(plan, keepingFiles: keepFiles,
+                                                 backingUpTo: backup ? URL(fileURLWithPath: store.backupFolder) : nil)
+                    }
                 } label: {
                     Text(plan.onlyForgetsMissing ? "Forget" : "Move to Trash")
                         .frame(minWidth: 100)
@@ -116,6 +144,8 @@ struct TrashSheet: View {
             .padding(20)
         }
         .frame(width: 560)
+        // Once a backup starts, the removal follows it; closing the sheet wouldn't stop either.
+        .interactiveDismissDisabled(working)
     }
 
     private var listHeight: CGFloat {
