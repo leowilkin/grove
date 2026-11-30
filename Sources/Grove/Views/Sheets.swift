@@ -6,8 +6,10 @@ struct TrashSheet: View {
     var plan: TrashPlan
 
     @State private var working = false
+    @State private var keepFiles = true
 
     var body: some View {
+        let warningCount = plan.warningCount(keepingFiles: keepFiles)
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 14) {
                 IconTile(symbol: plan.onlyForgetsMissing ? "questionmark.folder.fill" : "trash.fill",
@@ -21,9 +23,9 @@ struct TrashSheet: View {
             }
             .padding(20)
 
-            if plan.warningCount > 0 {
+            if warningCount > 0 {
                 Label {
-                    Text("\(store.count(plan.warningCount, "item")) \(plan.warningCount == 1 ? "has" : "have") work that may not exist anywhere else. Check the notes below before continuing.")
+                    Text("\(store.count(warningCount, "item")) \(warningCount == 1 ? "has" : "have") work that may not exist anywhere else. Check the notes below before continuing.")
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
                 }
@@ -61,6 +63,17 @@ struct TrashSheet: View {
                                     .font(.caption)
                                     .foregroundStyle(.orange)
                             }
+                            if !entry.keeps.isEmpty {
+                                if keepFiles {
+                                    Label("Keeps \(store.fileList(entry.keeps)) for when you clone it again", systemImage: "key.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.teal)
+                                } else {
+                                    Label("Ignored files a clone won't bring back: \(store.fileList(entry.keeps))", systemImage: "exclamationmark.triangle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                }
+                            }
                         }
                     }
                     .padding(.vertical, 3)
@@ -70,6 +83,14 @@ struct TrashSheet: View {
             .alternatingRowBackgrounds()
             .frame(height: listHeight)
             .padding(.horizontal, 20)
+
+            if plan.canKeepFiles {
+                Toggle("Keep ignored files like .env, and offer them back if you clone this again", isOn: $keepFiles)
+                    .toggleStyle(.checkbox)
+                    .font(.callout)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+            }
 
             HStack {
                 if !plan.onlyForgetsMissing {
@@ -82,12 +103,12 @@ struct TrashSheet: View {
                     .keyboardShortcut(.cancelAction)
                 Button(role: .destructive) {
                     working = true
-                    Task { await store.performTrash(plan) }
+                    Task { await store.performTrash(plan, keepingFiles: keepFiles) }
                 } label: {
                     Text(plan.onlyForgetsMissing ? "Forget" : "Move to Trash")
                         .frame(minWidth: 100)
                 }
-                .keyboardShortcut(plan.warningCount == 0 ? .defaultAction : nil)
+                .keyboardShortcut(warningCount == 0 ? .defaultAction : nil)
                 .buttonStyle(.borderedProminent)
                 .tint(plan.onlyForgetsMissing ? .accentColor : .red)
                 .disabled(working)
@@ -98,7 +119,7 @@ struct TrashSheet: View {
     }
 
     private var listHeight: CGFloat {
-        let rows = plan.entries.reduce(CGFloat(0)) { $0 + 50 + CGFloat($1.warnings.count) * 17 }
+        let rows = plan.entries.reduce(CGFloat(0)) { $0 + 50 + CGFloat($1.warnings.count + ($1.keeps.isEmpty ? 0 : 1)) * 17 }
         return min(340, rows + 8)
     }
 

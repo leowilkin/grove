@@ -190,6 +190,7 @@ enum Scanner {
         }
         // An upstream with no ahead/behind line means the remote branch is gone.
         info.upstreamGone = info.upstream != nil && !sawAheadBehind
+        info.localFiles = await KeptFiles.list(in: path)
 
         let log = await Git.run(path, ["log", "-1", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ct"])
         let fields = log.trimmed.split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)

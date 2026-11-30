@@ -126,6 +126,8 @@ struct TrashPlan: Identifiable {
         var item: GroveItem
         var note: String?
         var warnings: [String]
+        /// Local files Grove can keep for when the repository is cloned again.
+        var keeps: [String] = []
     }
 
     let id = UUID()
@@ -137,6 +139,13 @@ struct TrashPlan: Identifiable {
 
     var onlyForgetsMissing: Bool { entries.allSatisfy(\.item.isMissing) }
     var warningCount: Int { entries.filter { !$0.warnings.isEmpty }.count }
+    var canKeepFiles: Bool { entries.contains { !$0.keeps.isEmpty } }
+
+    /// Items with something that may not exist anywhere else, counting local files as at
+    /// risk only when they won't be kept.
+    func warningCount(keepingFiles: Bool) -> Int {
+        entries.filter { !$0.warnings.isEmpty || (!keepingFiles && !$0.keeps.isEmpty) }.count
+    }
 }
 
 struct BranchPlan: Identifiable {
@@ -156,6 +165,7 @@ struct Recommendation: Identifiable {
         case show(SidebarItem)
         case cleanBranches
         case forgetMissing
+        case putBackKeptFiles
     }
 
     var id: String
@@ -182,6 +192,8 @@ final class GroveStore {
     var trashPlan: TrashPlan?
     var branchPlan: BranchPlan?
     var errorMessage: String?
+    /// Newest first.
+    var keptSets: [KeptSet] = []
 
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var scanTask: Task<Void, Never>?
@@ -220,6 +232,7 @@ final class GroveStore {
         pinned = Set(d.stringArray(forKey: "pinned") ?? [])
         items = Cache.load(root: rootPath, from: support)
         lastScanned = items.isEmpty ? nil : Date()
+        keptSets = KeptFiles.load(support)
     }
 
     var rootDisplay: String { (rootPath as NSString).abbreviatingWithTildeInPath }
@@ -343,8 +356,49 @@ final class GroveStore {
         }
     }
 
+    /// The newest set kept from a repository with this one's remote, while some of its files
+    /// are missing here. Grove recognises a fresh clone this way, wherever it lands.
+    func keptSet(for item: GroveItem) -> KeptSet? {
+        guard item.kind == .repository, !item.isMissing, let remote = item.git?.remoteURL else { return nil }
+        let identity = RemoteURL.identity(remote)
+        return keptSets.first { set in
+            RemoteURL.identity(set.remoteURL) == identity
+                && set.files.contains { (try? FileManager.default.attributesOfItem(atPath: item.path + "/" + $0)) == nil }
+        }
+    }
+
+    var filesToPutBack: [(set: KeptSet, item: GroveItem)] {
+        guard !keptSets.isEmpty else { return [] }
+        return items.compactMap { item in keptSet(for: item).map { ($0, item) } }
+    }
+
+    /// Local files in a worktree that its repository has no identical copy of.
+    func unsharedLocalFiles(_ item: GroveItem) -> [String] {
+        guard item.kind == .worktree, let files = item.git?.localFiles, !files.isEmpty else { return [] }
+        guard let parent = item.parentPath else { return files }
+        return files.filter { !FileManager.default.contentsEqual(atPath: item.path + "/" + $0, andPath: parent + "/" + $0) }
+    }
+
+    /// `.env, .dev.vars and 2 more`
+    func fileList(_ files: [String]) -> String {
+        guard files.count > 3 else { return files.joined(separator: ", ") }
+        return files.prefix(2).joined(separator: ", ") + " and \(files.count - 2) more"
+    }
+
     var recommendations: [Recommendation] {
         var list: [Recommendation] = []
+        let toPutBack = filesToPutBack
+        if let first = toPutBack.first {
+            let cloned = first.item.name == first.set.name ? first.set.name : "\(first.set.name) (now \(first.item.name))"
+            list.append(Recommendation(
+                id: "kept", symbol: "key.fill", tint: .teal,
+                title: "Put back kept files",
+                detail: toPutBack.count == 1
+                    ? "\(cloned) was cloned again. Grove kept \(fileList(first.set.files)) when you removed it on \(first.set.keptAt.formatted(date: .abbreviated, time: .omitted))."
+                    : "\(count(toPutBack.count, "repository")) you cloned again have files Grove kept when you removed them, like \(fileList(first.set.files)).",
+                bytes: nil, actionTitle: "Put Back", action: .putBackKeptFiles
+            ))
+        }
         let finished = items(for: .finishedWorktrees)
         if !finished.isEmpty {
             let merged = finished.filter { [.merged, .remoteDeleted].contains(cleanupReason($0)) }.count
@@ -357,10 +411,14 @@ final class GroveStore {
         }
         let dormantRepos = items(for: .dormantRepositories)
         if !dormantRepos.isEmpty {
+            var detail = "\(count(dormantRepos.count, "repository")) untouched for over \(dormantDays) days, with every commit already on a remote. You can clone them again any time."
+            if dormantRepos.contains(where: { !($0.git?.localFiles ?? []).isEmpty }) {
+                detail += " Grove keeps ignored files like .env until you do."
+            }
             list.append(Recommendation(
                 id: "repos", symbol: "moon.zzz.fill", tint: .indigo,
                 title: "Clear out dormant repositories",
-                detail: "\(count(dormantRepos.count, "repository")) untouched for over \(dormantDays) days, with every commit already on a remote. You can clone them again any time.",
+                detail: detail,
                 bytes: totalBytes(dormantRepos), actionTitle: "Review", action: .show(.dormantRepositories)
             ))
         }
@@ -437,6 +495,8 @@ final class GroveStore {
             branchPlan = makeBranchPlan(scope: nil)
         case .forgetMissing:
             trashPlan = makeTrashPlan(Set(items.filter(\.isMissing).map(\.path)))
+        case .putBackKeptFiles:
+            Task { await putBack(filesToPutBack) }
         }
     }
 
@@ -696,7 +756,9 @@ final class GroveStore {
         let chosen = items.filter { ids.contains($0.id) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
         for item in chosen {
-            entries.append(.init(item: item, note: nil, warnings: warnings(for: item)))
+            // Only a repository with a remote can be cloned again to get its files back.
+            let keeps = item.kind == .repository && item.hasRemote && !item.isMissing ? item.git?.localFiles ?? [] : []
+            entries.append(.init(item: item, note: nil, warnings: warnings(for: item), keeps: keeps))
             included.insert(item.path)
         }
         // Removing a repository strands its linked worktrees, so they go with it.
@@ -746,35 +808,91 @@ final class GroveStore {
         }
         if git.stashes > 0, item.kind == .repository { list.append(count(git.stashes, "stash")) }
         if item.isLocked { list.append("Worktree is locked") }
+        let unshared = unsharedLocalFiles(item)
+        if !unshared.isEmpty { list.append("Ignored files that only exist here: \(fileList(unshared))") }
         return list
     }
 
-    func performTrash(_ plan: TrashPlan) async {
+    /// Local files of repositories in the plan are copied aside first, unless `keepingFiles`
+    /// is off. If they can't all be kept, nothing is removed.
+    func performTrash(_ plan: TrashPlan, keepingFiles: Bool = true) async {
         trashPlan = nil
+        var kept: [KeptSet] = []
         do {
+            if keepingFiles {
+                for entry in plan.entries where !entry.keeps.isEmpty {
+                    guard let remote = entry.item.git?.remoteURL else { continue }
+                    if let set = try await KeptFiles.keep(entry.item.path, name: entry.item.name, remoteURL: remote, support: support) {
+                        kept.append(set)
+                    }
+                }
+            }
             let record = try await Actions.remove(folders: plan.folders, admins: plan.admins, repair: plan.repair, support: support)
             let removed = Set(plan.entries.map(\.item.path))
             items.removeAll { removed.contains($0.path) }
             selection.subtract(removed)
+            keptSets = KeptFiles.load(support)
             Cache.save(items, root: rootPath, to: support)
             let n = plan.entries.count
-            let message = plan.onlyForgetsMissing
+            let keptFiles = kept.reduce(0) { $0 + $1.files.count }
+            var message = plan.onlyForgetsMissing
                 ? "Forgot \(count(n, "missing worktree"))"
                 : "Moved \(count(n, "item")) to the Trash"
+            if keptFiles > 0 { message += ", keeping \(count(keptFiles, "local file"))" }
+            let keptNow = kept
             registerUndo(plan.onlyForgetsMissing ? "Forget Worktrees" : "Move to Trash") { store in
                 let failures = await Actions.restore(record)
                 if !failures.isEmpty {
                     store.errorMessage = "Couldn't put back \(store.count(failures.count, "item")). They're still in the Trash."
                 }
+                // A repository that's back has its files again, so its copies can go.
+                KeptFiles.forget(keptNow.filter { FileManager.default.fileExists(atPath: $0.path) }, support: store.support)
+                store.keptSets = KeptFiles.load(store.support)
                 store.toast = Toast(message: "Put back \(store.count(n, "item"))", canUndo: false)
                 store.refresh()
             }
             toast = Toast(message: message, canUndo: true)
             refresh()
         } catch {
+            KeptFiles.forget(kept, support: support)
             errorMessage = error.localizedDescription
             refresh()
         }
+    }
+
+    // MARK: Kept files
+
+    func putBack(_ pairs: [(set: KeptSet, item: GroveItem)]) async {
+        guard !pairs.isEmpty else { return }
+        var records: [PutBackRecord] = []
+        for pair in pairs {
+            records.append(await KeptFiles.putBack(pair.set, into: pair.item.path, support: support))
+        }
+        keptSets = KeptFiles.load(support)
+        let moved = records.reduce(0) { $0 + $1.moved.count }
+        guard moved > 0 else {
+            if records.allSatisfy({ $0.matched.isEmpty }) {
+                errorMessage = "Couldn't put back the kept files. Something else is already where they go."
+            }
+            return
+        }
+        let done = records
+        registerUndo("Put Back Files") { store in
+            for record in done { await KeptFiles.undo(record, support: store.support) }
+            store.keptSets = KeptFiles.load(store.support)
+            store.toast = Toast(message: "Kept \(store.count(moved, "file")) again", canUndo: false)
+        }
+        let target = pairs.count == 1 ? " into \(pairs[0].item.name)" : ""
+        toast = Toast(message: "Put back \(count(moved, "file"))\(target)", canUndo: true)
+    }
+
+    func discard(_ set: KeptSet) async {
+        do {
+            try await KeptFiles.discard(set, support: support)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+        keptSets = KeptFiles.load(support)
     }
 
     // MARK: Branches

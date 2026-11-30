@@ -231,6 +231,150 @@ final class GroveTests {
         #expect((await git(root + "/nebula-api", "worktree", "list")).stdout.contains("experiment"))
     }
 
+    // MARK: Kept files
+
+    @Test func findsIgnoredFilesWorthKeepingButNotDependencies() throws {
+        #expect(try item("pixel-garden").git?.localFiles == [".env"])
+        #expect(try item("retro-weather").git?.localFiles == [])
+        #expect(KeptFiles.isWorthKeeping("apps/web/.env.local"))
+        #expect(KeptFiles.isWorthKeeping(".dev.vars"))
+        #expect(KeptFiles.isWorthKeeping(".claude/settings.local.json"))
+        #expect(KeptFiles.isWorthKeeping("certs/dev.pem"))
+        #expect(!KeptFiles.isWorthKeeping("dist/app.js"))
+        #expect(!KeptFiles.isWorthKeeping(".DS_Store"))
+    }
+
+    @Test func removingARepositoryKeepsItsFilesForTheNextClone() async throws {
+        defer { store.stop() }
+        let undoManager = undoManager()
+        let repo = try item("pixel-garden")
+        let plan = store.makeTrashPlan([repo.path])
+        #expect(plan.entries.first?.keeps == [".env"])
+        #expect(plan.warningCount(keepingFiles: true) == 0)
+        #expect(plan.warningCount(keepingFiles: false) == 1)
+
+        undoManager.beginUndoGrouping()
+        await store.performTrash(plan)
+        undoManager.endUndoGrouping()
+        #expect(!FileManager.default.fileExists(atPath: repo.path))
+        let set = try #require(store.keptSets.first)
+        #expect(set.files == [".env"])
+        #expect(set.remoteURL == repo.git?.remoteURL)
+        let mode = try FileManager.default.attributesOfItem(atPath: store.support.keptFiles.path)[.posixPermissions] as? Int
+        #expect(mode == 0o700)
+
+        // A fresh clone, somewhere else and with the remote spelled differently, is recognised.
+        let clone = root + "/garden-again"
+        try await sh("git clone -q 'file://\(base)/remotes/pixel-garden.git' '\(clone)'")
+        await store.scan()
+        let cloned = try item("garden-again")
+        #expect(store.keptSet(for: cloned)?.id == set.id)
+        #expect(store.recommendations.first?.id == "kept")
+
+        undoManager.beginUndoGrouping()
+        await store.putBack(store.filesToPutBack)
+        undoManager.endUndoGrouping()
+        #expect(try String(contentsOfFile: clone + "/.env", encoding: .utf8) == "API_KEY=fern-test-key\n")
+        #expect(store.keptSets.isEmpty)
+        #expect(store.keptSet(for: cloned) == nil)
+
+        await undo(undoManager)
+        await waitFor { !store.keptSets.isEmpty }
+        #expect(!FileManager.default.fileExists(atPath: clone + "/.env"))
+        #expect(store.keptSet(for: cloned)?.files == [".env"])
+
+        await undo(undoManager)
+        await waitFor { FileManager.default.fileExists(atPath: repo.path) }
+    }
+
+    @Test func puttingBackNeverReplacesAFileOrLeavesTheRepository() async throws {
+        defer { store.stop() }
+        let undoManager = undoManager()
+        let repo = try item("pixel-garden")
+        try await sh("""
+        cd '\(repo.path)'
+        mkdir -p config && echo "SECRET=fern" > config/.env.local && echo "PORT=1" > .env.local
+        """)
+        await store.scan()
+        undoManager.beginUndoGrouping()
+        await store.performTrash(store.makeTrashPlan([repo.path]))
+        undoManager.endUndoGrouping()
+        let set = try #require(store.keptSets.first)
+        #expect(set.files == [".env", ".env.local", "config/.env.local"])
+
+        // The clone already has its own .env, and its config folder leads somewhere else.
+        let clone = root + "/garden-again"
+        let outside = base + "/outside"
+        try await sh("""
+        git clone -q '\(base)/remotes/pixel-garden.git' '\(clone)'
+        echo "API_KEY=newer" > '\(clone)/.env'
+        mkdir -p '\(outside)' && ln -s '\(outside)' '\(clone)/config'
+        """)
+        await store.scan()
+        undoManager.beginUndoGrouping()
+        await store.putBack(store.filesToPutBack)
+        undoManager.endUndoGrouping()
+
+        #expect(try String(contentsOfFile: clone + "/.env", encoding: .utf8) == "API_KEY=newer\n")
+        #expect(try String(contentsOfFile: clone + "/.env.local", encoding: .utf8) == "PORT=1\n")
+        #expect(!FileManager.default.fileExists(atPath: outside + "/.env.local"))
+        #expect(store.keptSets.first?.files == [".env", "config/.env.local"], "whatever couldn't go back stays kept")
+
+        await undo(undoManager)
+        await undo(undoManager)
+        await waitFor { FileManager.default.fileExists(atPath: repo.path) }
+    }
+
+    @Test func undoingARemovalDropsTheKeptCopies() async throws {
+        defer { store.stop() }
+        let undoManager = undoManager()
+        let repo = try item("pixel-garden")
+        undoManager.beginUndoGrouping()
+        await store.performTrash(store.makeTrashPlan([repo.path]))
+        undoManager.endUndoGrouping()
+        #expect(store.keptSets.count == 1)
+
+        await undo(undoManager)
+        await waitFor { store.keptSets.isEmpty }
+        #expect(store.keptSets.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: repo.path + "/.env"))
+    }
+
+    @Test func removingWithoutKeepingLeavesNothingBehind() async throws {
+        defer { store.stop() }
+        let undoManager = undoManager()
+        let repo = try item("pixel-garden")
+        undoManager.beginUndoGrouping()
+        await store.performTrash(store.makeTrashPlan([repo.path]), keepingFiles: false)
+        undoManager.endUndoGrouping()
+        #expect(store.keptSets.isEmpty)
+
+        await undo(undoManager)
+        await waitFor { FileManager.default.fileExists(atPath: repo.path) }
+    }
+
+    @Test func aWorktreesOwnIgnoredFilesAreCalledOut() async throws {
+        let repo = root + "/nebula-api"
+        let login = try item("nebula-api-login")
+        try await sh("""
+        echo ".env" >> '\(repo)/.git/info/exclude'
+        echo "PORT=1" > '\(repo)/.env'
+        echo "PORT=1" > '\(login.path)/.env'
+        """)
+        await store.scan()
+        #expect(store.warnings(for: try item("nebula-api-login")).isEmpty, "same as the repository's copy")
+
+        try await sh("echo 'PORT=2' > '\(login.path)/.env'")
+        await store.scan()
+        #expect(store.warnings(for: try item("nebula-api-login")) == ["Ignored files that only exist here: .env"])
+    }
+
+    @Test func remotesMatchHoweverTheyAreWritten() {
+        #expect(RemoteURL.identity("git@github.com:Fern/Moss.git") == RemoteURL.identity("https://github.com/fern/moss"))
+        #expect(RemoteURL.identity("https://github.com/fern/moss/") == "github.com/fern/moss")
+        #expect(RemoteURL.identity("git@github.com:fern/moss.git") != RemoteURL.identity("git@github.com:fern/moss-fork.git"))
+    }
+
     // MARK: Branches
 
     @Test func deletingStaleBranchesCanBeUndone() async throws {
