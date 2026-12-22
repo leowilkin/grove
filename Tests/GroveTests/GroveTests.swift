@@ -375,6 +375,94 @@ final class GroveTests {
         #expect(RemoteURL.identity("git@github.com:fern/moss.git") != RemoteURL.identity("git@github.com:fern/moss-fork.git"))
     }
 
+    // MARK: Backups
+
+    private func entries(of archive: URL) async -> Set<String> {
+        Set(await Shell.run("/usr/bin/tar", ["-tf", archive.path]).lines.map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "/")) })
+    }
+
+    @Test func backupHoldsCodeButNotDependenciesOrHistory() async throws {
+        let repo = root + "/moss-site"
+        try await sh("""
+        cd '\(repo)'
+        mkdir -p docs/target
+        echo keep > docs/target/notes.md
+        printf '.env\\ndist/\\n' > .gitignore
+        git add -A docs .gitignore
+        git commit -qm "Docs and ignores"
+        echo secret > .env
+        mkdir -p dist src node_modules/left-pad target/debug .venv/lib
+        echo x > dist/app.js
+        echo new > src/new.ts
+        echo x > node_modules/left-pad/index.js
+        echo x > target/debug/app
+        echo x > .venv/lib/site.py
+        """)
+        await store.scan()
+
+        let archive = try await Backups.archive(try item("moss-site"), into: URL(fileURLWithPath: base + "/backups"))
+        #expect(archive.lastPathComponent.hasPrefix("moss-site "))
+        #expect(archive.pathExtension == "xz")
+        let names = await entries(of: archive)
+        #expect(names.isSuperset(of: ["moss-site", "moss-site/notes.txt", "moss-site/.gitignore", "moss-site/src/new.ts"]))
+        #expect(names.contains("moss-site/docs/target/notes.md"), "git tracks it, so it stays whatever its folder is called")
+        for left in ["moss-site/.git", "moss-site/.env", "moss-site/dist", "moss-site/node_modules", "moss-site/target", "moss-site/.venv"] {
+            #expect(!names.contains { $0 == left || $0.hasPrefix(left + "/") }, "\(left) shouldn't be in the backup")
+        }
+        // The working copy, uncommitted edits included.
+        let notes = await Shell.run("/usr/bin/tar", ["-xOf", archive.path, "moss-site/notes.txt"])
+        #expect(notes.stdout.hasSuffix("edit\n"))
+
+        let again = try await Backups.archive(try item("moss-site"), into: URL(fileURLWithPath: base + "/backups"))
+        #expect(again != archive, "a second backup never overwrites the first")
+    }
+
+    @Test func backupOfALooseFolderSkipsDependencies() async throws {
+        try await sh("mkdir -p '\(root)/scratch/node_modules/x' && echo x > '\(root)/scratch/node_modules/x/i.js'")
+        let archive = try await Backups.archive(try item("scratch"), into: URL(fileURLWithPath: base + "/backups"))
+        #expect(await entries(of: archive) == ["scratch", "scratch/todo.txt"])
+    }
+
+    @Test func aWorktreeBackupIsNamedAfterItsRepository() throws {
+        let name = Backups.archiveName(for: try item("nebula-api-login"), at: Date(timeIntervalSince1970: 0))
+        #expect(name.hasPrefix("nebula-api (nebula-api-login) 1970-01-01 at "))
+    }
+
+    @Test func aFailedBackupMovesNothingToTheTrash() async throws {
+        defer { store.stop() }
+        let repo = try item("pixel-garden")
+        // A file where the backup folder should be, so the folder can't be made.
+        try await sh("touch '\(base)/not-a-folder'")
+        await store.performTrash(store.makeTrashPlan([repo.path]), backingUpTo: URL(fileURLWithPath: base + "/not-a-folder/backups"))
+        #expect(FileManager.default.fileExists(atPath: repo.path))
+        #expect(store.items.contains { $0.id == repo.id })
+        #expect(store.errorMessage?.contains("nothing was moved to the Trash") == true)
+        #expect(store.backupStatus == nil)
+        // Backups run before ignored files are kept, so a failed one leaves no copy of its .env behind.
+        #expect(repo.git?.localFiles == [".env"])
+        #expect(store.keptSets.isEmpty)
+        #expect(KeptFiles.load(store.support).isEmpty)
+    }
+
+    @Test func backingUpThenTrashingCanBeUndone() async throws {
+        defer { store.stop() }
+        let undoManager = undoManager()
+        let repo = try item("retro-weather")
+        let folder = URL(fileURLWithPath: base + "/backups")
+
+        undoManager.beginUndoGrouping()
+        await store.performTrash(store.makeTrashPlan([repo.path]), backingUpTo: folder)
+        undoManager.endUndoGrouping()
+        #expect(!FileManager.default.fileExists(atPath: repo.path))
+        let archives = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        #expect(archives.count == 1 && archives[0].hasPrefix("retro-weather "))
+        #expect(store.toast?.message == "Backed up and moved 1 item to the Trash")
+
+        await undo(undoManager)
+        await waitFor { FileManager.default.fileExists(atPath: repo.path) }
+        #expect(FileManager.default.fileExists(atPath: repo.path))
+    }
+
     // MARK: Branches
 
     @Test func deletingStaleBranchesCanBeUndone() async throws {

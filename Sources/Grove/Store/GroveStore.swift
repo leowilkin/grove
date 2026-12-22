@@ -191,6 +191,8 @@ final class GroveStore {
     var toast: Toast?
     var trashPlan: TrashPlan?
     var branchPlan: BranchPlan?
+    /// What the trash sheet shows while it backs items up.
+    var backupStatus: String?
     var errorMessage: String?
     /// Newest first.
     var keptSets: [KeptSet] = []
@@ -215,6 +217,8 @@ final class GroveStore {
     var terminalID: String? { didSet { defaults.set(terminalID, forKey: "terminalID") } }
     var showExternalWorktrees: Bool { didSet { defaults.set(showExternalWorktrees, forKey: "showExternalWorktrees") } }
     var pinned: Set<String> { didSet { defaults.set(Array(pinned).sorted(), forKey: "pinned") } }
+    var backupBeforeRemoving: Bool { didSet { defaults.set(backupBeforeRemoving, forKey: "backupBeforeRemoving") } }
+    var backupFolder: String { didSet { defaults.set(backupFolder, forKey: "backupFolder") } }
 
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored let support: SupportFolder
@@ -230,12 +234,15 @@ final class GroveStore {
         terminalID = d.string(forKey: "terminalID") ?? Apps.terminals.first?.bundleID
         showExternalWorktrees = d.object(forKey: "showExternalWorktrees") as? Bool ?? true
         pinned = Set(d.stringArray(forKey: "pinned") ?? [])
+        backupBeforeRemoving = d.object(forKey: "backupBeforeRemoving") as? Bool ?? false
+        backupFolder = d.string(forKey: "backupFolder") ?? Backups.defaultFolder.path
         items = Cache.load(root: rootPath, from: support)
         lastScanned = items.isEmpty ? nil : Date()
         keptSets = KeptFiles.load(support)
     }
 
     var rootDisplay: String { (rootPath as NSString).abbreviatingWithTildeInPath }
+    var backupDisplay: String { (backupFolder as NSString).abbreviatingWithTildeInPath }
     var isBusy: Bool { phase == .scanning || { if case .fetching = phase { true } else { false } }() }
     var editor: ExternalApp? { Apps.app(editorID, in: Apps.editors) }
     var terminal: ExternalApp? { Apps.app(terminalID, in: Apps.terminals) }
@@ -813,9 +820,31 @@ final class GroveStore {
         return list
     }
 
-    /// Local files of repositories in the plan are copied aside first, unless `keepingFiles`
-    /// is off. If they can't all be kept, nothing is removed.
-    func performTrash(_ plan: TrashPlan, keepingFiles: Bool = true) async {
+    /// With `backupFolder`, every item still on disk is archived there first. Then local files
+    /// of repositories in the plan are copied aside, unless `keepingFiles` is off. If any backup
+    /// fails, or the files can't all be kept, nothing is removed.
+    func performTrash(_ plan: TrashPlan, keepingFiles: Bool = true, backingUpTo backupFolder: URL? = nil) async {
+        // Backups go first, while the sheet still shows their progress, and before anything is
+        // kept, so a failed backup leaves nothing behind.
+        var backedUp = 0
+        if let backupFolder {
+            let sources = plan.entries.map(\.item).filter { !$0.isMissing }
+            for (index, item) in sources.enumerated() {
+                backupStatus = sources.count == 1
+                    ? "Backing up \(item.name)…"
+                    : "Backing up \(item.name) (\(index + 1) of \(sources.count))…"
+                do {
+                    _ = try await Backups.archive(item, into: backupFolder)
+                    backedUp += 1
+                } catch {
+                    backupStatus = nil
+                    trashPlan = nil
+                    errorMessage = "Couldn't back up \(item.name), so nothing was moved to the Trash. \(error.localizedDescription)"
+                    return
+                }
+            }
+            backupStatus = nil
+        }
         trashPlan = nil
         var kept: [KeptSet] = []
         do {
@@ -837,7 +866,7 @@ final class GroveStore {
             let keptFiles = kept.reduce(0) { $0 + $1.files.count }
             var message = plan.onlyForgetsMissing
                 ? "Forgot \(count(n, "missing worktree"))"
-                : "Moved \(count(n, "item")) to the Trash"
+                : "\(backedUp > 0 ? "Backed up and moved" : "Moved") \(count(n, "item")) to the Trash"
             if keptFiles > 0 { message += ", keeping \(count(keptFiles, "local file"))" }
             let keptNow = kept
             registerUndo(plan.onlyForgetsMissing ? "Forget Worktrees" : "Move to Trash") { store in

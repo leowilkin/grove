@@ -47,6 +47,23 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("Back up code before moving it to the Trash", isOn: $store.backupBeforeRemoving)
+                LabeledContent("Save backups in") {
+                    HStack(spacing: 8) {
+                        Text(store.backupDisplay)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Button("Choose…", action: chooseBackupFolder)
+                    }
+                }
+            } header: {
+                Text("Backups")
+            } footer: {
+                Text("Each item gets its own .tar.xz archive: the files git tracks, plus new files that aren't committed yet. Dependency and build folders, git history and ignored files are left out; .env and the like go to Kept Files, below.")
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
                 if store.keptSets.isEmpty {
                     Text("Nothing kept right now.")
                         .foregroundStyle(.secondary)
@@ -129,6 +146,20 @@ struct SettingsView: View {
         panel.message = "Choose the folder where you keep your git repositories."
         if panel.runModal() == .OK, let url = panel.url {
             store.rootPath = url.path
+        }
+    }
+
+    private func chooseBackupFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: store.backupFolder)
+        panel.prompt = "Choose"
+        panel.message = "Choose where Grove saves backups of what you remove."
+        if panel.runModal() == .OK, let url = panel.url {
+            store.backupFolder = url.path
         }
     }
 }
